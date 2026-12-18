@@ -67,7 +67,7 @@ description: >-
 
 Typical llama.cpp candidates to sweep (measure each, nothing here is a recommendation for a given machine): `-ngl` / `--n-cpu-moe` / `-ot` placement, `-b` and `-ub` (prefill speed vs memory), `-fa`, `-ctk/-ctv`, `-t` threads for CPU parts, `-np` slots, speculative decoding when the model supports it.
 
-**MTP / MoE A/B rule:** never flip MTP and KV quant in the same step. Report **prefill tok/s and decode tok/s separately**. If prefill collapses after enabling MTP (or after `q4` KV + MTP together), treat that as a failed change even if decode looks faster on short prompts. Decision models: sweep `-ub` against **full-size** prompts—small `-ub` that "saves VRAM" will 100% fail long routing requests.
+**Why MTP / MoE A/B should flip one knob:** MTP and KV quant both change buffer/layout pressure; changing both hides the cause. Report **prefill tok/s and decode tok/s separately**. On a small card, prefills that collapse after MTP (or after `q4` KV + MTP) mean the combo does not fit—even if short-prompt decode looks faster. On a large card the same combo can pass; still measure. Decision models: sweep `-ub` against **full-size** prompts, because a small `-ub` "saves VRAM" only by rejecting long routing requests.
 
 ## Tuning sampling parameters
 - Start from the model card's recommended values per mode (thinking / non-thinking, code / chat). Server defaults (llama.cpp: temp 0.8, top_p 0.95, top_k 40, min_p 0.05) are generic.

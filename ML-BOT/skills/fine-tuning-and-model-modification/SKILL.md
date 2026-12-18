@@ -121,9 +121,13 @@ SFT first; preference tuning or abliteration afterwards, each separate, evaluati
 - Tune merge weights on a validation set; merged models can lose either capability. Merging cannot combine different architectures or tokenizers; use distillation instead.
 
 ## LoRA adapters at inference
-- llama.cpp can load adapters with `--lora file.gguf` (optionally scaled), which allows A/B testing a fine-tune without merging. Compatibility depends on the base the adapter was trained on and on converter support; test it.
-- vLLM supports serving multiple LoRA adapters on one base.
-- Merging the adapter into the fp16/bf16 base (not 4-bit) gives a standalone model for conversion.
+- llama.cpp: `--lora file.gguf` (optional scale) on top of the base GGUF. Why use this: A/B a domain adapter (code style, persona, tool format) without building a new full quant; remove `--lora` to roll back.
+- Why base must match: same architecture and training base revision (including MoE). Wrong base → load failure or garbage. Smoke a short prompt after attach.
+- Why VRAM rises slightly: adapter weights join the base. On a nearly full consumer card that margin can tip spill/OOM when combined with mmproj, MTP, or large `-ub`—measure after attach. On large cards it is usually noise.
+- llama-swap: bake `--lora` into one model `cmd`, or expose base vs base+lora as two swap keys/aliases so clients select by `model` id (many UIs cannot pass adapter paths themselves).
+- Order of experiments: get the base MoE/chat profile healthy (prefill), then attach LoRA, then try MTP/KV changes—one step at a time so failures are attributable.
+- vLLM can serve multiple LoRA adapters on one base.
+- Merge into fp16/bf16 base (not 4-bit) when you need a single redistributable GGUF or a runner without adapter support. See also skill `local-inference-and-quantization` → *LoRA adapters at serve time*.
 
 ## Quantization for deployment
 - GGUF (llama.cpp/Ollama/LM Studio): Q4_K_M default (~4.9 bits), Q5_K_M/Q6_K for quality, IQ4_XS with importance matrix when short on memory, Q8_0 near-lossless. imatrix calibration on representative text improves low-bit quants. Check with `llama-perplexity`.
