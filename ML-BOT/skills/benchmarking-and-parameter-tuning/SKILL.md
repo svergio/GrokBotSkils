@@ -61,6 +61,7 @@ description: >-
 4. **Realistic sizes**: your real prompt lengths and depths, real output lengths, real concurrency.
 5. **Control caching**: prefix cache hits make the second run look miraculous. Either disable caching for the test or measure both cold and warm explicitly.
 6. **Watch the system**: GPU memory at peak, spills to shared/system memory (sudden large slowdowns), thermal throttling, other processes using the GPU.
+   - **Windows WDDM spill checklist:** during the same request, log **prefill tok/s**, `nvidia-smi` **dedicated vs shared**, and **PCIe throughput**. Stall signature: tok/s collapses, shared elevated **and climbing**, PCIe high. Constant shared at idle with good tok/s may be pinned buffers—not spill. See skill `local-inference-and-quantization` → *Production runbook: Windows WDDM*.
 7. **Check quality didn't move** for flags that can change outputs (KV quantization, quant type, speculative decoding settings, context shift). Speed wins that change answers need a quality eval.
 8. **Write it down** (template below) before changing the next thing.
 

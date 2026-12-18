@@ -70,6 +70,7 @@ Rules:
 - `--slot-prompt-similarity` (default 0.10): how similar a request must be to reuse a slot. With several parallel slots (`-np`), requests may land on a slot holding a different conversation and recompute everything; pin with `id_slot` when one client owns a slot.
 - `--slot-save-path` + `POST /slots/{id}?action=save|restore` save a slot's KV to disk: useful for a fixed huge system prompt reused across restarts.
 - A server that unloads a model on idle (TTL in a model swapper) loses its cache; the next long request pays full prefill again. Note it when diagnosing "random" slow requests.
+- **Compression proxies (e.g. Headroom-class):** they shrink *what gets sent* to the LLM but do not change upstream cancel behavior. **DO NOT** set proxy timeout shorter than measured heavy prefill unless clients use streaming and tolerate partial work. **DO NOT** retry the same huge non-streaming body after timeout—the server may still be finishing the first prefill. Align `ttl` on swap with session length so you are not cold-starting models every few minutes.
 - `--context-shift` (off by default) drops old tokens when the window fills; it changes what the model sees. Prefer explicit compaction.
 
 **vLLM**: Automatic Prefix Caching hashes KV blocks by their tokens plus the prefix before them and reuses matching blocks across requests; docs describe it as "almost a free lunch" that doesn't change outputs. Same ordering rules apply.

@@ -86,8 +86,18 @@ llama-server -m /models/model.gguf --port 8080 -ngl 99 -c 32768 -fa on -ctk q8_0
 ## Sampling and thinking toggle
 - Defaults in llama.cpp: temperature 0.8, top_p 0.95, top_k 40, min_p 0.05, presence_penalty 0. Always check the model card for recommended values per mode.
 - Qwen3-style thinking mode (card recommendation): temperature 0.6, top_p 0.95, top_k 20, no greedy decoding; non-thinking: 0.7 / 0.8 / 20. Newer generations may differ.
-- Disable thinking per request in llama-server: `"chat_template_kwargs": {"enable_thinking": false}`. Server-wide: `-rea off` / `--reasoning off`.
-- Known issue (model/build specific): in some builds `reasoning_effort: "off"` with a Qwen-family model returned HTTP 500 "Conflicting thinking settings", because the server passes `enable_thinking=true` unless told otherwise; sending `enable_thinking: false` works (llama.cpp issue #33743). Accepted `reasoning_effort` values are template-specific.
+- Disable thinking per request: `"chat_template_kwargs": {"enable_thinking": false}` or (OpenAI-style) `reasoning_effort` where the template supports it.
+- **DO NOT** put `--reasoning off` on `llama-server` if any client may send `reasoning_effort` or thinking kwargs. That combination often returns HTTP 500 ("Conflicting thinking settings") on Qwen-family templates (llama.cpp issue #33743).
+- **DO** default thinking off per model in **llama-swap** with optional params, so clients can still opt in:
+
+```yaml
+filters:
+  setParams:
+    reasoning_effort?: "off"
+```
+
+- Per-request override still works when the server was started with `--reasoning on` and only the swap filter supplies the default `"off"`.
+- Known issue (model/build specific): `reasoning_effort: "off"` without matching template support may still fail; `enable_thinking: false` in `chat_template_kwargs` is the reliable off switch when the template allows it.
 - Code/agents: keep presence_penalty at 0 unless the card says otherwise; penalties can distort repeated exact tokens (indentation, identifiers) and cause language mixing.
 - Chat template: stored in GGUF metadata, used through the Jinja engine (`--jinja` on by default in current builds). Wrong or missing template after conversion/merge → garbled or oddly formatted replies; fix with `--chat-template-file` from the original repo.
 - Tool calling: llama-server supports OpenAI-style tools via the Jinja template, with native parsers for several formats and a generic fallback (log line `Chat format: Generic`). If tool calls come back as plain text, the template is wrong or the model wasn't trained for tools.
@@ -102,6 +112,58 @@ llama-server -m /models/model.gguf --port 8080 -ngl 99 -c 32768 -fa on -ctk q8_0
 6. Watch logs for unknown IPs, odd user agents and requests at odd hours (llama-swap: `/logs`, `/logs/stream`).
 7. Check how the web UI is authenticated if it is exposed.
 8. Don't enable llama-server's experimental built-in file/shell tools (`--tools`, `--agent`) in untrusted environments.
+
+## Production runbook: Windows WDDM + tight VRAM (~10–12 GB class)
+
+Use this when a user runs **llama-server behind llama-swap on Windows + NVIDIA WDDM** (not Linux bare metal TCC). This is operational truth, not a quant encyclopedia.
+
+### DO NOT
+- Do **not** declare a config "safe" from parameter math alone. Load one model, run a realistic prompt, read `nvidia-smi` and server logs, then change **one** knob.
+- Do **not** raise `-ub` / `-b` on MoE chat models without measuring idle VRAM first; oversized micro-batches reserve huge **compute buffers** and can stall before the first token.
+- Do **not** set server-wide `--reasoning off` while clients send `reasoning_effort` (see above); use llama-swap `filters.setParams` instead.
+- Do **not** assume a compression proxy cancels upstream work when the client disconnects: **non-streaming** requests often run prefill to completion anyway. Use `stream: true` for long prompts and align proxy timeout with worst-case prefill.
+- Do **not** put host-specific paths, ports, or personal tunnel URLs in shared skill text.
+
+### WDDM sysmem spill (diagnose before tuning)
+On Windows, `nvidia-smi` shows **dedicated** (VRAM) and **shared** (WDDM / pinned host). A **stall** often looks like:
+- Prefill or decode drops to a few tok/s (orders of magnitude below a healthy run).
+- **Dedicated** near the card limit while **shared** jumps (e.g. well above a few hundred MB **and still climbing under load**).
+- **PCIe** traffic spikes (high GB/s) with GPU **SM** busy but effective memory bandwidth looks wrong.
+
+**Healthy contrast:** after load, hundreds of MB **shared** with **normal** tok/s and **moderate** PCIe can be **pinned CUDA host compute buffers**, not spill. Diagnose with **speed + PCIe + whether shared grows during a request**, not shared MB alone.
+
+**Mitigation order (one change at a time, remeasure):**
+1. Reduce `-ub` (and sometimes `-b`) until idle dedicated leaves headroom for KV + desktop compositor (`dwm` often holds hundreds of MB).
+2. MoE on tight VRAM: increase `--n-cpu-moe` / `--cpu-moe`, lower `--moe-cache-mib`, enable `--fit on` with a realistic `-fitt` (ms budget for layer offload).
+3. KV: `-ctk/-ctv` `q8_0` or `q4_0` with `-fa on` when acceptable.
+4. Windows: NVIDIA Control Panel → per-`llama-server.exe` → **CUDA – Sysmem Fallback Policy = Prefer No Sysmem Fallback**. If load then OOMs, revert and use step 2 instead of silently spilling.
+
+### Decision / router models and `-ub`
+Some small **decision** or **routing** models **reject prompts longer than `-ub`** (treat micro-batch as a hard prompt cap). For that role:
+- **DO** set `-ub` ≥ the **maximum prompt tokens** that role will ever see (often `-ub` = `-c` for a dedicated 8k router).
+- **DO NOT** copy chat-model `-ub 1024` onto a decision model that must read multi-k token agent context.
+- Free VRAM via `--fit`, KV quant, and `-np 1`, not by silently capping `-ub` below real traffic.
+
+### llama-swap: groups, TTL, capabilities, audio
+- Put **one GPU-heavy LLM at a time** in a `groups:` entry with `swap: true` when VRAM is tight. Optional `exclusive: true` unloads other groups.
+- Set **`ttl`** (per model or `globalTTL`) to unload idle models; note every unload **drops KV cache**—the next long request pays full prefill. Match TTL to how long conversations stay hot.
+- Declare **`capabilities`** for non-chat backends so routers/clients pick the right model:
+
+```yaml
+capabilities:
+  in: [text]
+  out: [audio]
+```
+
+Use for **audiocpp**, **whisper-server**, **sd-server**, etc.: set `checkEndpoint` (`/health` or `/v1/models`), and `useModelName` when the upstream model id differs from the swap key. Put **STT/TTS/image** in the **same swap config** as LLMs only when they share a GPU group intentionally; otherwise separate groups to avoid surprise unloads.
+
+### MoE cache and `--fit` (llama.cpp ≥ 1.2.x class builds)
+- `--moe-cache-mib`: caches expert paths in VRAM; faster generation but larger idle footprint. On ~10 GB, **lower** moe-cache when spill appears **before** lowering context.
+- `--fit on` + `-fitt <ms>`: time-budgeted layer/tensor placement when full `-ngl 99` does not fit. Re-run after driver or build upgrades.
+
+### Headroom-style proxies and timeouts
+- If a **context compression / routing proxy** sits in front of swap, set its **request timeout** below client hang limits but **above** measured worst-case prefill for your longest prompt (heavy 45k-token prefills can be tens of seconds to minutes).
+- Log proxy **and** upstream; compare latency through swap vs through proxy when debugging "random slow" requests.
 
 ## Sources
 - llama.cpp: https://github.com/ggml-org/llama.cpp
