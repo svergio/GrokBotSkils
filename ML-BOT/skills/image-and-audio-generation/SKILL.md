@@ -27,7 +27,10 @@ description: >-
 - **Stable Diffusion WebUI Forge**: A1111-style web UI with better resource management; simpler than node graphs for prompt-and-click work.
 - **stable-diffusion.cpp**: pure C/C++ inference (SD, Flux, Wan and many newer models), GGUF weights, has a server with OpenAI-style and A1111-style APIs. README warns the API and CLI change frequently.
 - **diffusers (Python)**: library route for scripts and services; supports pipeline-level quantization (below).
-- **audiocpp / whisper-server** (and similar): small OpenAI-style or task-specific HTTP servers for STT/TTS. When they sit behind **llama-swap** with LLMs on one GPU, declare **`capabilities`** (`in: [audio]`, `out: [text]` etc.), `checkEndpoint`, and `useModelName` if the upstream id differs from the swap key so routers do not send chat completions to an ASR backend. Same `groups` / `ttl` rules as LLMs—loading a 35B chat model can unload STT until the next request pays a cold start.
+- **audiocpp / whisper-server** (and similar): small OpenAI-style or task-specific HTTP servers for STT/TTS. When they sit behind **llama-swap** with LLMs on one GPU:
+  - Declare **`capabilities`** (`STT`: `in: [audio]`, `out: [text]`; `TTS`: `in: [text]`, `out: [audio]`), `checkEndpoint` (`/health` or `/`), and `useModelName` if the upstream id differs from the swap key.
+  - **DO NOT** point chat/agent traffic at STT/TTS aliases. **DO NOT** apply llama.cpp MoE/MTP/KV flags to audiocpp—they are a different binary.
+  - Same `groups` / `ttl` as LLMs: loading a big chat MoE **unloads** STT/TTS until the next call pays cold start. Measure that latency if agents alternate "think → speak → listen".
 - **APIs**: hosted image models avoid VRAM limits; compare price per image, resolution, editing support, content policy and output license in the provider's current docs.
 
 ## Model families and licenses (check each card)

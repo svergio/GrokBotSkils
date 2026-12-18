@@ -139,27 +139,62 @@ On Windows, `nvidia-smi` shows **dedicated** (VRAM) and **shared** (WDDM / pinne
 4. Windows: NVIDIA Control Panel → per-`llama-server.exe` → **CUDA – Sysmem Fallback Policy = Prefer No Sysmem Fallback**. If load then OOMs, revert and use step 2 instead of silently spilling.
 
 ### Decision / router models and `-ub`
-Some small **decision** or **routing** models **reject prompts longer than `-ub`** (treat micro-batch as a hard prompt cap). For that role:
-- **DO** set `-ub` ≥ the **maximum prompt tokens** that role will ever see (often `-ub` = `-c` for a dedicated 8k router).
-- **DO NOT** copy chat-model `-ub 1024` onto a decision model that must read multi-k token agent context.
-- Free VRAM via `--fit`, KV quant, and `-np 1`, not by silently capping `-ub` below real traffic.
+Some small **decision** / **routing** models (Nemotron-Decision class and similar) treat **`-ub` as a hard max prompt size**: requests with more tokens than `-ub` return errors like "too large" / fail validation. They are **not** chat MoE profiles.
 
-### llama-swap: groups, TTL, capabilities, audio
-- Put **one GPU-heavy LLM at a time** in a `groups:` entry with `swap: true` when VRAM is tight. Optional `exclusive: true` unloads other groups.
-- Set **`ttl`** (per model or `globalTTL`) to unload idle models; note every unload **drops KV cache**—the next long request pays full prefill. Match TTL to how long conversations stay hot.
-- Declare **`capabilities`** for non-chat backends so routers/clients pick the right model:
+**DO**
+- Set `-ub` = `-c` (or at least ≥ the largest real agent/system prompt you will send). Example pattern: `-c 8192 -b 8192 -ub 8192 -np 1`.
+- Free VRAM with `--fit on` + a measured `-fitt`, KV `q8_0` (or safer), and single slot (`-np 1`)—not by shrinking `-ub`.
+- Smoke with **production-shaped** prompts (multi-k tokens, many questions), not 50-token hello world.
+- Declare `capabilities.out: [decisions]` (or whatever the swap/router expects) so chat traffic does not land here by alias accident.
+
+**DO NOT**
+- Copy chat MoE flags (`-ub 1024`, big `-c` 200k, `-np 3`, heavy moe-cache) onto a decision model.
+- "Save VRAM" by dropping `-ub` below real traffic—then every long routing call fails while the card looks idle.
+- Run decision and a 35B chat model as concurrent residents on a ~10 GB card; swap them.
+
+### STT / TTS behind llama-swap
+**audiocpp**, **whisper-server**, and similar are separate processes, not GGUF chat models. Put them in the same `config.yaml` only with explicit routing metadata:
 
 ```yaml
+checkEndpoint: /health   # or /v1/models for some image servers
+useModelName: <upstream-id>   # when the swap key != what the server reports
 capabilities:
-  in: [text]
-  out: [audio]
+  in: [audio]    # STT
+  out: [text]
+# TTS:
+# in: [text]
+# out: [audio]
 ```
 
-Use for **audiocpp**, **whisper-server**, **sd-server**, etc.: set `checkEndpoint` (`/health` or `/v1/models`), and `useModelName` when the upstream model id differs from the swap key. Put **STT/TTS/image** in the **same swap config** as LLMs only when they share a GPU group intentionally; otherwise separate groups to avoid surprise unloads.
+**DO NOT** send `/v1/chat/completions` to an ASR/TTS model. **DO** put STT/TTS in a **swap group** with LLMs when they share one GPU—loading a big chat MoE **will unload** STT until the next call pays cold start. Prefer a short `ttl` on media models if they are bursty, and a longer one on the default chat model.
 
-### MoE cache and `--fit` (llama.cpp ≥ 1.2.x class builds)
-- `--moe-cache-mib`: caches expert paths in VRAM; faster generation but larger idle footprint. On ~10 GB, **lower** moe-cache when spill appears **before** lowering context.
-- `--fit on` + `-fitt <ms>`: time-budgeted layer/tensor placement when full `-ngl 99` does not fit. Re-run after driver or build upgrades.
+### MoE, MTP, KV quant — DO NOT folklore
+MoE and multi-token prediction (MTP / `--spec-type draft-mtp` class flags) are **separate knobs**. Mixing them "because the card said so" without measuring is how stacks get wrecked.
+
+**What MoE actually does**
+- Total params sit in memory; only a few experts run per token. Speed ≈ active params; **VRAM ≈ all experts** unless you offload (`--n-cpu-moe` / `--cpu-moe` / `--fit`).
+- `--moe-cache-mib`: reuses prefill-sized buffers as an expert cache during **generation** (newer llama.cpp ~1.2.x). Helps decode; **costs idle VRAM**. On tight cards, **lower** moe-cache when spill starts—**before** you gut context.
+- Expert offload / `--fit` is normal on ~10 GB. Slower decode is OK. **WDDM spill** (dedicated full + shared climbing + PCIe screaming + tok/s collapsed) is **not** OK.
+
+**What MTP actually does**
+- Speculative draft heads speed **decode**, not prefill. Prefill still pays full prompt cost.
+- Draft and main model **share compute buffers** on modern builds; large `-ub` + MTP often **does not fit** until you cut `-ub` or drop MTP.
+- Older builds: enabling MTP **destroyed prefill** (orders of magnitude slower). After upgrading, **remeasure prefill and decode separately**—never enable MTP from release notes alone.
+
+**DO NOT (hard)**
+- Do **not** treat "turn on MTP + quantize KV to `q4_0`" as a free win. That combo was a common bad default: KV `q4` buys context; MTP buys draft buffers. Together on MoE + WDDM they often **stall prefill** or OOM at load. Change **one** of: MTP on/off, `-ctk/-ctv`, `-ub`, moe-cache—then measure.
+- Do **not** claim "nothing bad if context / experts spill—MoE will still prefill fine with MTP." **False.** Spill and undersized draft/shared buffers show up as **dead prefill** (few tok/s), hangs, or load failure—not as a graceful soft degrade. MTP does **not** protect prefill.
+- Do **not** enable MTP on models without draft/MTP heads in the GGUF.
+- Do **not** enable MTP on decision/STT/TTS/image backends.
+
+**DO**
+- Baseline: MoE chat **without** MTP, measure prefill at real context; then try MTP only if decode is the bottleneck and buffers fit.
+- Prefer KV `q8_0` when you still have VRAM; use `q4_0` when you need longer context and have **already** measured that prefill stays healthy.
+- After any llama.cpp bump that mentions "shared MTP buffers" or "MoE cache", re-smoke **long prefill** first, then decode.
+
+### llama-swap: groups, TTL, capabilities
+- Put **one GPU-heavy LLM at a time** in a `groups:` entry with `swap: true` when VRAM is tight. Optional `exclusive: true` unloads other groups.
+- Set **`ttl`** (per model or `globalTTL`) to unload idle models; every unload **drops KV cache**—next long request pays full prefill.
 
 ### Headroom-style proxies and timeouts
 - If a **context compression / routing proxy** sits in front of swap, set its **request timeout** below client hang limits but **above** measured worst-case prefill for your longest prompt (heavy 45k-token prefills can be tens of seconds to minutes).
